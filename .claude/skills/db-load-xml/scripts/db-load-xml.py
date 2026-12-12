@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-load-xml v1.46 — Load 1C configuration from XML files
+# db-load-xml v1.47 — Load 1C configuration from XML files
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 # Регистронезависимый ввод — паритет с PS1: в PowerShell имена параметров и [ValidateSet]
 # регистр не различают, в argparse совпадение точное.
@@ -75,6 +76,7 @@ V8_OWNED_KEYS = [
     "/UseTemplate", "/AddToList", "/Execute", "/C", "/URL", "/UC",
     "/DumpIB", "/RestoreIB", "/DumpCfg", "/LoadCfg",
     "/DumpConfigToFiles", "/LoadConfigFromFiles", "/UpdateDBCfg",
+    "-Extension", "-AllExtensions",
     "/DumpExternalDataProcessorOrReportToFiles", "/LoadExternalDataProcessorOrReportFromFiles",
 ]
 # Пакетные команды платформы. В одной командной строке DESIGNER выполняет ТОЛЬКО ПОСЛЕДНЮЮ,
@@ -91,7 +93,7 @@ V8_BATCH_KEYS = [
 IBCMD_OWNED_KEYS = [
     "--db-path", "--data", "--out", "--file", "--load", "--restore",
     "--import", "--export", "--apply", "--force", "--create-database",
-    "--user", "--password",
+    "--user", "--password", "--extension",
 ]
 V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N", "/ConfigurationRepositoryN", "/ConfigurationRepositoryP"]
 IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--user"]
@@ -996,7 +998,7 @@ def apply_check_report(exe, conn_args, extension, extra_args, secure=False):
         print(f"[note] applicability check skipped: {ac['reason']}")
         return False
     if ac["exit"] != 0 or ac["lines"]:
-        print("[warning] the extension is loaded, but the platform will not apply it:")
+        print("[warning] applicability check reports problems; the extension may not be applied or may be applied partially:")
         for line in ac["lines"]:
             print(f"  {line}")
         return True
@@ -1017,6 +1019,88 @@ def apply_check_enabled(disabled):
         except Exception:
             pass
     return True
+
+
+def _local_child(el, local):
+    if el is None:
+        return None
+    for c in list(el):
+        if c.tag.split("}")[-1] == local:
+            return c
+    return None
+
+
+def get_extension_sources(root):
+    """-AllExtensions: один подкаталог = одно расширение; имя — из Configuration.xml."""
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name.lower())
+    except OSError as e:
+        print(f"Error: cannot read {root}: {e}")
+        sys.exit(1)
+    sources = []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        cfg = os.path.join(entry.path, "Configuration.xml")
+        if not os.path.isfile(cfg):
+            print(f"Error: '{entry.name}' has no Configuration.xml; -AllExtensions expects one subdirectory per extension")
+            print("  Use -Extension <name> for a single extension source.")
+            sys.exit(1)
+        try:
+            root_el = ET.parse(cfg).getroot()
+        except Exception as e:
+            print(f"Error: cannot read {cfg}: {e}")
+            sys.exit(1)
+        name_el = _local_child(_local_child(_local_child(root_el, "Configuration"), "Properties"), "Name")
+        name = (name_el.text or "").strip() if name_el is not None else ""
+        if not name:
+            print(f"Error: no extension Name in {cfg}")
+            sys.exit(1)
+        sources.append({"name": name, "dir": entry.path})
+    sources.sort(key=lambda s: s["name"].lower())
+    if not sources:
+        print(f"Error: -AllExtensions expects one subdirectory per extension with Configuration.xml under {root}")
+        print("  Pass a directory of extension subdirectories, or load them one by one with -Extension <name>.")
+        sys.exit(1)
+    counts = {}
+    for s in sources:
+        key = s["name"].lower()
+        counts[key] = counts.get(key, 0) + 1
+    dups = sorted(n for n, c in counts.items() if c > 1)
+    if dups:
+        print(f"Error: duplicate extension name(s): {', '.join(dups)}")
+        sys.exit(1)
+    return sources
+
+
+def run_update_scope(v8path, conn_args, extension, extra_args, secure, temp_dir):
+    """Отдельный /UpdateDBCfg: своя область расширения, свой /Out, свой /@-файл."""
+    a = ["DESIGNER"] + list(conn_args) + ["/UpdateDBCfg"]
+    if extension:
+        a += ["-Extension", f'"{extension}"']
+    out_file = os.path.join(temp_dir, "update_" + os.urandom(8).hex() + ".txt")
+    a += ["/Out", f'"{out_file}"', "/DisableStartupDialogs"]
+    a += [quote_if_needed(x) for x in extra_args]
+    plan = build_platform_launch(v8path, a, "1cv8", secure)
+    print(f"Running: 1cv8.exe {plan['display']}")
+    if plan["command_file"]:
+        print(f"Command: {plan['projection']}")
+    try:
+        r = run_v8(v8path, plan["arguments"])
+    finally:
+        remove_platform_launch(plan)
+    if os.path.isfile(out_file):
+        try:
+            with open(out_file, encoding="utf-8-sig", errors="replace") as f:
+                log = f.read()
+            if log:
+                print("--- Update log ---")
+                print(log)
+                print("--- End ---")
+        except Exception:
+            pass
+    print_platform_output(r)
+    return r.returncode
 
 
 def run_ibcmd(cmd, has_username=False, warn_no_user=True):
@@ -1223,6 +1307,9 @@ def main():
         "--db-path": "-InfoBasePath",
         "--user": "-UserName",
         "--password": "-Password",
+        "-Extension": "-Extension <имя>",
+        "-AllExtensions": "-AllExtensions",
+        "--extension": "-Extension <имя>",
     }
     extra_args = resolve_extra_args(engine, v8_extra, ibcmd_extra, arg_hints)
 
@@ -1270,6 +1357,14 @@ def main():
         print("Error: -AllExtensions cannot be combined with a partial load (-Files/-ListFile)")
         print("  Загружайте расширения по одному: -Extension <имя>, -ConfigDir — каталог этого расширения.")
         sys.exit(1)
+    # Движки по-разному выбирают приоритет, если передать оба флага: ibcmd берёт
+    # -AllExtensions, 1cv8 — -Extension. Неоднозначность отбиваем до платформы.
+    if args.Extension and args.AllExtensions:
+        print("Error: -Extension and -AllExtensions are mutually exclusive; pass one")
+        sys.exit(1)
+    extension_sources = []
+    if args.AllExtensions:
+        extension_sources = get_extension_sources(args.ConfigDir)
 
     # --- ibcmd branch (file infobase only; hierarchical full-directory import) ---
     if engine == "ibcmd":
@@ -1277,7 +1372,74 @@ def main():
             print("Error: ibcmd config import supports hierarchical format only (use -Format Hierarchical or 1cv8)")
             sys.exit(1)
         if args.AllExtensions:
-            arguments = ["infobase", "config", "import", "all-extensions", args.ConfigDir, f"--db-path={args.InfoBasePath}"]
+            # import all-extensions на проверенных сборках падает даже на точном
+            # export→import round-trip; именованный импорт работает — грузим по одному.
+            loop_dir = tempfile.mkdtemp(prefix="db_load_xml_")
+            atexit.register(shutil.rmtree, loop_dir, ignore_errors=True)
+            total = len(extension_sources)
+            for i, src in enumerate(extension_sources, 1):
+                staging = os.path.join(loop_dir, f"ext_{i}")
+                os.makedirs(staging, exist_ok=True)
+                arguments = ["infobase", "config", "import", f"--db-path={args.InfoBasePath}",
+                             f"--extension={src['name']}", src["dir"]]
+                if args.UserName:
+                    arguments.append(f"--user={args.UserName}")
+                if args.Password:
+                    arguments.append(f"--password={args.Password}")
+                arguments.append(f"--data={staging}")
+                arguments.extend(extra_args)
+                print(f"Loading extension '{src['name']}' ({i}/{total})...")
+                print(f"Running: ibcmd {' '.join(format_args_for_display(arguments, engine))}")
+                result = run_ibcmd([v8path] + arguments, bool(args.UserName))
+                print_platform_output(result)
+                if result.returncode != 0:
+                    print(f"Error loading extension '{src['name']}' (code: {result.returncode}){describe_exit(result.returncode)}")
+                    sys.exit(result.returncode)
+            print(f"All extensions loaded successfully from: {args.ConfigDir}")
+            exit_code = 0
+            strict_apply_failed = False
+            if args.UpdateDB:
+                for i, src in enumerate(extension_sources, 1):
+                    staging = os.path.join(loop_dir, f"ext_{i}")
+                    apply_args = ["infobase", "config", "apply", f"--db-path={args.InfoBasePath}", "--force",
+                                  f"--extension={src['name']}"]
+                    if args.UserName:
+                        apply_args.append(f"--user={args.UserName}")
+                    if args.Password:
+                        apply_args.append(f"--password={args.Password}")
+                    apply_args.append(f"--data={staging}")
+                    apply_args.extend(extra_args)
+                    print(f"Updating extension '{src['name']}' ({i}/{total})...")
+                    print(f"Running: ibcmd {' '.join(format_args_for_display(apply_args, engine))}")
+                    ar = run_ibcmd([v8path] + apply_args, bool(args.UserName))
+                    print_platform_output(ar)
+                    if ar.returncode != 0:
+                        print(f"Error updating extension '{src['name']}' (code: {ar.returncode}){describe_exit(ar.returncode)}")
+                        sys.exit(ar.returncode)
+                    print(f"Extension '{src['name']}' updated successfully")
+                    if apply_check_enabled(args.NoApplyCheck):
+                        ac_conn = ["/F", f'"{args.InfoBasePath}"']
+                        if args.UserName:
+                            ac_conn.append('/N' + quote_text(args.UserName))
+                        if args.Password:
+                            ac_conn.append('/P' + quote_text(args.Password))
+                        # Strict-предупреждение не обрывает остальные расширения.
+                        if apply_check_report(v8path, ac_conn, src["name"], [], secure=secure) and args.StrictLog:
+                            strict_apply_failed = True
+            elif apply_check_enabled(args.NoApplyCheck):
+                ac_conn = ["/F", f'"{args.InfoBasePath}"']
+                if args.UserName:
+                    ac_conn.append('/N' + quote_text(args.UserName))
+                if args.Password:
+                    ac_conn.append('/P' + quote_text(args.Password))
+                for src in extension_sources:
+                    print(f"Checking extension '{src['name']}'...")
+                    if apply_check_report(v8path, ac_conn, src["name"], [], secure=secure) and args.StrictLog:
+                        strict_apply_failed = True
+            if strict_apply_failed and exit_code == 0:
+                print("[strict] applicability warnings were found; the exit code is 1")
+                exit_code = 1
+            sys.exit(exit_code)
         elif args.Mode == "Partial":
             # partial: import specific files (relative to ConfigDir)
             if args.ListFile:
@@ -1320,8 +1482,6 @@ def main():
         exit_code = 0
         if args.UpdateDB:
             apply_args = ["infobase", "config", "apply", f"--db-path={args.InfoBasePath}", "--force"]
-            # Без --extension apply обновляет только основную конфигурацию — расширение
-            # остаётся неприменённым в конфигурации базы данных.
             if args.Extension:
                 apply_args.append(f"--extension={args.Extension}")
             if args.UserName:
@@ -1334,7 +1494,10 @@ def main():
             ar = run_ibcmd([v8path] + apply_args, bool(args.UserName))
             exit_code = ar.returncode
             if exit_code == 0:
-                print("Database configuration updated successfully")
+                if args.Extension:
+                    print(f"Extension '{args.Extension}' updated successfully")
+                else:
+                    print("Database configuration updated successfully")
             else:
                 print(f"Error updating database configuration (code: {exit_code}){describe_exit(exit_code)}")
             print_platform_output(ar)
@@ -1432,6 +1595,14 @@ def main():
         elif args.AllExtensions:
             arguments.append("-AllExtensions")
 
+        # --- UpdateDB ---
+        # Основная конфигурация остаётся на комбинированной строке (давно работающий путь).
+        # Расширения обновляются отдельными запусками: -Extension в строке загрузки относится
+        # к загрузке, а не к обновлению, и на новых платформах комбинированное обновление
+        # расширения может молча не примениться.
+        if args.UpdateDB and not args.Extension and not args.AllExtensions:
+            arguments.append("/UpdateDBCfg")
+
         # --- Output ---
         out_file = os.path.join(temp_dir, "load_log.txt")
         arguments += ["/Out", f'"{out_file}"']
@@ -1497,55 +1668,42 @@ def main():
             if args.StrictLog:
                 exit_code = 1
 
-        # --- UpdateDB: отдельным запуском ---
-        # /UpdateDBCfg — пакетная команда, как и /LoadConfigFromFiles: в одной командной строке
-        # DESIGNER выполняет только последнюю, остальные молча отбрасывает (см. V8_BATCH_KEYS).
-        # Поэтому обновление идёт вторым запуском — и с собственной областью расширения:
-        # -Extension/-AllExtensions в командной строке загрузки относится к ней, а обновление
-        # без своей области применяло бы только основную конфигурацию, оставляя расширение
-        # неприменённым в конфигурации базы данных.
-        if exit_code == 0 and args.UpdateDB:
-            upd_args = ["DESIGNER"] + conn_args + ["/UpdateDBCfg"]
-            if args.Extension:
-                upd_args += ["-Extension", f'"{args.Extension}"']
-            elif args.AllExtensions:
-                upd_args.append("-AllExtensions")
-            upd_out_file = os.path.join(temp_dir, "update_log.txt")
-            upd_args += ["/Out", f'"{upd_out_file}"']
-            upd_args.append("/DisableStartupDialogs")
-            upd_args.extend(quote_if_needed(a) for a in extra_args)
-
-            upd_plan = build_platform_launch(v8path, upd_args, engine, secure)
-            print(f"Running: 1cv8.exe {upd_plan['display']}")
-            if upd_plan["command_file"]:
-                print(f"Command: {upd_plan['projection']}")
-            try:
-                upd_result = run_v8(v8path, upd_plan["arguments"])
-            finally:
-                remove_platform_launch(upd_plan)
-            upd_exit = upd_result.returncode
-
-            if upd_exit == 0:
-                print("Database configuration updated successfully")
-            else:
-                print(f"Error updating database configuration (code: {upd_exit}){describe_exit(upd_exit)}")
-                exit_code = upd_exit
-            if os.path.isfile(upd_out_file):
-                try:
-                    with open(upd_out_file, "r", encoding="utf-8-sig") as f:
-                        upd_log = f.read()
-                    if upd_log:
-                        print("--- Update log ---")
-                        print(upd_log)
-                        print("--- End ---")
-                except Exception:
-                    pass
-            print_platform_output(upd_result)
+        # --- UpdateDB для расширений: отдельным запуском, своя область ---
+        update_checked = False
+        strict_apply_failed = False
+        if exit_code == 0 and args.UpdateDB and (args.Extension or args.AllExtensions):
+            scopes = [args.Extension] if args.Extension else [s["name"] for s in extension_sources]
+            for i, scope in enumerate(scopes, 1):
+                print(f"Updating extension '{scope}' ({i}/{len(scopes)})...")
+                upd_exit = run_update_scope(v8path, conn_args, scope, extra_args, secure, temp_dir)
+                if upd_exit != 0:
+                    print(f"Error updating extension '{scope}' (code: {upd_exit}){describe_exit(upd_exit)}")
+                    exit_code = upd_exit
+                    break
+                print(f"Extension '{scope}' updated successfully")
+                if apply_check_enabled(args.NoApplyCheck):
+                    update_checked = True
+                    # Strict-предупреждение не обрывает остальные расширения.
+                    if apply_check_report(v8path, conn_args, scope, extra_args, secure=secure) and args.StrictLog:
+                        strict_apply_failed = True
+            if strict_apply_failed and exit_code == 0:
+                print("[strict] applicability warnings were found; the exit code is 1")
+                exit_code = 1
 
         # Расширение могло загрузиться «успешно» и остаться неприменимым — спрашиваем платформу.
-        if (exit_code == 0 and (args.Extension or args.AllExtensions)
+        # Scoped-обновления уже проверили каждое имя в цикле; здесь — только путь без -UpdateDB.
+        if (not update_checked and exit_code == 0 and (args.Extension or args.AllExtensions)
                 and apply_check_enabled(args.NoApplyCheck)):
-            if apply_check_report(v8path, conn_args, args.Extension, extra_args, secure=secure) and args.StrictLog:
+            if args.AllExtensions:
+                for src in extension_sources:
+                    print(f"Checking extension '{src['name']}'...")
+                    if apply_check_report(v8path, conn_args, src["name"], extra_args, secure=secure) and args.StrictLog:
+                        strict_apply_failed = True
+            elif args.Extension:
+                if apply_check_report(v8path, conn_args, args.Extension, extra_args, secure=secure) and args.StrictLog:
+                    strict_apply_failed = True
+            if strict_apply_failed:
+                print("[strict] applicability warnings were found; the exit code is 1")
                 exit_code = 1
 
         sys.exit(exit_code)

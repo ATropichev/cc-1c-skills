@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-load-cf v1.33 — Load 1C configuration from CF file
+# db-load-cf v1.34 — Load 1C configuration from CF file
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -600,7 +600,7 @@ def apply_check_report(exe, conn_args, extension, extra_args, secure=False):
         print(f"[note] applicability check skipped: {ac['reason']}")
         return False
     if ac["exit"] != 0 or ac["lines"]:
-        print("[warning] the extension is loaded, but the platform will not apply it:")
+        print("[warning] applicability check reports problems; the extension may not be applied or may be applied partially:")
         for line in ac["lines"]:
             print(f"  {line}")
         return True

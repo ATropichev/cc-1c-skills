@@ -1,4 +1,4 @@
-﻿# db-load-git v1.44 — Load Git changes into 1C database
+﻿# db-load-git v1.45 — Load Git changes into 1C database
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 # NB: *nix-раскладку платформы (/opt/1cv8/<ver>/1cv8, без .exe) знает только .py-порт — PS на *nix не исполняется.
 <#
@@ -851,6 +851,7 @@ $script:V8OwnedKeys = @(
     '/UseTemplate', '/AddToList', '/Execute', '/C', '/URL', '/UC',
     '/DumpIB', '/RestoreIB', '/DumpCfg', '/LoadCfg',
     '/DumpConfigToFiles', '/LoadConfigFromFiles', '/UpdateDBCfg',
+    '-Extension', '-AllExtensions',
     '/DumpExternalDataProcessorOrReportToFiles', '/LoadExternalDataProcessorOrReportFromFiles'
 )
 # Пакетные команды платформы. В одной командной строке DESIGNER выполняет ТОЛЬКО ПОСЛЕДНЮЮ,
@@ -867,7 +868,7 @@ $script:V8BatchKeys = @(
 $script:IbcmdOwnedKeys = @(
     '--db-path', '--data', '--out', '--file', '--load', '--restore',
     '--import', '--export', '--apply', '--force', '--create-database',
-    '--user', '--password'
+    '--user', '--password', '--extension'
 )
 $script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP', '/N', '/ConfigurationRepositoryN', '/ConfigurationRepositoryP')
 $script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd', '--user')
@@ -1576,7 +1577,7 @@ function Invoke-ApplyCheckReport {
         return $false
     }
     if ($ac.ExitCode -ne 0 -or $ac.Lines.Count -gt 0) {
-        Write-Host "[warning] the extension is loaded, but the platform will not apply it:" -ForegroundColor Yellow
+        Write-Host "[warning] applicability check reports problems; the extension may not be applied or may be applied partially:" -ForegroundColor Yellow
         foreach ($l in $ac.Lines) { Write-Host "  $l" -ForegroundColor Yellow }
         return $true
     }
@@ -1595,6 +1596,40 @@ function Get-ApplyCheckEnabled {
         } catch {}
     }
     return $true
+}
+
+function Invoke-UpdateRun {
+    # Отдельный /UpdateDBCfg: своя область расширения, свой /Out, свой /@-файл.
+    param(
+        [string]$Extension,
+        [string[]]$ConnArgs,
+        [string[]]$ExtraArgs,
+        [bool]$Secure,
+        [string]$TempDir
+    )
+    $a = @("DESIGNER") + $ConnArgs + @("/UpdateDBCfg")
+    if ($Extension) { $a += "-Extension", "`"$Extension`"" }
+    $outFile = Join-Path $TempDir ("update_" + [guid]::NewGuid().ToString('N') + ".txt")
+    $a += "/Out", "`"$outFile`"", "/DisableStartupDialogs"
+    $a += @($ExtraArgs | ForEach-Object { ConvertTo-QuotedIfNeeded $_ })
+    $plan = Build-PlatformLaunch -PlatformPath $V8Path -Arguments $a -Engine '1cv8' -Secure $Secure
+    Write-Host "Running: 1cv8.exe $($plan.Display)"
+    if ($plan.CommandFile) { Write-Host "Command: $($plan.Projection)" }
+    try {
+        $res = Invoke-PlatformProcess $V8Path $plan.Arguments -PreQuoted
+    } finally {
+        Remove-PlatformLaunch $plan
+    }
+    if (Test-Path $outFile) {
+        $log = Get-Content $outFile -Raw -ErrorAction SilentlyContinue
+        if ($log) {
+            Write-Host "--- Update log ---"
+            Write-Host $log
+            Write-Host "--- End ---"
+        }
+    }
+    Write-PlatformOutput $res.Output
+    return $res.ExitCode
 }
 
 
@@ -1628,7 +1663,7 @@ if (-not $DryRun) {
 }
 
 # --- Resolve additional arguments for the selected engine ---
-$argHints = @{ '/F' = '-InfoBasePath'; '/S' = '-InfoBaseServer + -InfoBaseRef'; '/N' = '-UserName'; '/P' = '-Password'; '--db-path' = '-InfoBasePath'; '--user' = '-UserName'; '--password' = '-Password' }
+$argHints = @{ '/F' = '-InfoBasePath'; '/S' = '-InfoBaseServer + -InfoBaseRef'; '/N' = '-UserName'; '/P' = '-Password'; '--db-path' = '-InfoBasePath'; '--user' = '-UserName'; '--password' = '-Password'; '-Extension' = '-Extension <имя>'; '-AllExtensions' = '-Extension <имя>'; '--extension' = '-Extension <имя>' }
 $extraArgs = @(Resolve-ExtraArgs $engine $AdditionalV8Arguments $AdditionalIbcmdArguments $argHints)
 
 # --- Validate config dir ---
@@ -1643,11 +1678,10 @@ if ($Source -eq "Commit" -and -not $CommitRange) {
     exit 1
 }
 
-# --- -AllExtensions: загрузка частями идёт по одному расширению ---
-# Конфигуратор сочетание -AllExtensions с -listFile отвергает сам, ibcmd его не поддерживает.
+# --- -AllExtensions: навык грузит изменения частично, по одному расширению ---
 if ($AllExtensions) {
-    Write-Host "Error: -AllExtensions cannot be combined with a partial load" -ForegroundColor Red
-    Write-Host "  Загружайте расширения по одному: -Extension <имя>, -ConfigDir — каталог этого расширения." -ForegroundColor Yellow
+    Write-Host "Error: db-load-git does not support -AllExtensions; use -Extension <name>" -ForegroundColor Red
+    Write-Host "  Загружайте расширения по одному: -Extension <имя>." -ForegroundColor Yellow
     exit 1
 }
 
@@ -1839,8 +1873,6 @@ try {
         Write-PlatformOutput $output
         if ($UpdateDB) {
             $applyArgs = @("infobase", "config", "apply", "--db-path=$InfoBasePath", "--force")
-            # Без --extension apply обновляет только основную конфигурацию — расширение
-            # остаётся неприменённым в конфигурации базы данных.
             if ($Extension) { $applyArgs += "--extension=$Extension" }
             if ($UserName) { $applyArgs += "--user=$UserName" }
             if ($Password) { $applyArgs += "--password=$Password" }
@@ -1851,18 +1883,19 @@ try {
             $applyOut = $__ib.Output
             $exitCode = $__ib.ExitCode
             if ($exitCode -eq 0) {
-                Write-Host "Database configuration updated successfully" -ForegroundColor Green
+                if ($Extension) { Write-Host "Extension '$Extension' updated successfully" -ForegroundColor Green }
+                else { Write-Host "Database configuration updated successfully" -ForegroundColor Green }
             } else {
                 Write-Host "Error updating database configuration (code: $exitCode)$(Get-ExitAnnotation $exitCode)" -ForegroundColor Red
             }
+            Write-PlatformOutput $applyOut
+        }
         # Проверку применимости умеет только 1cv8 — соединение для неё собираем в его форме.
         if ($exitCode -eq 0 -and $Extension -and (Get-ApplyCheckEnabled -Disabled:$NoApplyCheck)) {
             $acConn = @("/F", "`"$InfoBasePath`"")
             if ($UserName) { $acConn += ("/N" + (ConvertTo-QuotedText $UserName)) }
             if ($Password) { $acConn += ("/P" + (ConvertTo-QuotedText $Password)) }
             if ((Invoke-ApplyCheckReport $V8Path $acConn $Extension @() -Secure $secure) -and $StrictLog) { $exitCode = 1 }
-        }
-            Write-PlatformOutput $applyOut
         }
         exit $exitCode
     }
@@ -1909,6 +1942,13 @@ try {
     # --- Extensions ---
     if ($Extension) {
         $arguments += "-Extension", "`"$Extension`""
+    }
+
+    # --- UpdateDB ---
+    # Для расширения обновление идёт отдельным запуском: -Extension в строке загрузки
+    # относится к загрузке, а не к обновлению.
+    if ($UpdateDB -and -not $Extension) {
+        $arguments += "/UpdateDBCfg"
     }
 
     # --- Output ---
@@ -1962,48 +2002,16 @@ try {
         if ($StrictLog) { $exitCode = 1 }
     }
 
-    # --- UpdateDB: отдельным запуском ---
-    # /UpdateDBCfg — пакетная команда, как и /LoadConfigFromFiles: в одной командной строке
-    # DESIGNER выполняет только последнюю, остальные молча отбрасывает (см. V8BatchKeys выше).
-    # Поэтому обновление идёт вторым запуском — и с собственной областью расширения:
-    # -Extension в командной строке загрузки относится к ней, а обновление без своей области
-    # применяло бы только основную конфигурацию, оставляя расширение неприменённым
-    # в конфигурации базы данных.
-    if ($exitCode -eq 0 -and $UpdateDB) {
-        $updArgs = @("DESIGNER") + $connArgs + @("/UpdateDBCfg")
-        if ($Extension) {
-            $updArgs += "-Extension", "`"$Extension`""
-        }
-        $updOutFile = Join-Path $tempDir "update_log.txt"
-        $updArgs += "/Out", "`"$updOutFile`""
-        $updArgs += "/DisableStartupDialogs"
-        $updArgs += @($extraArgs | ForEach-Object { ConvertTo-QuotedIfNeeded $_ })
-
-        $updPlan = Build-PlatformLaunch -PlatformPath $V8Path -Arguments $updArgs -Engine $engine -Secure $secure
-        Write-Host "Running: 1cv8.exe $($updPlan.Display)"
-        if ($updPlan.CommandFile) { Write-Host "Command: $($updPlan.Projection)" }
-        try {
-            $__upd = Invoke-PlatformProcess $V8Path $updPlan.Arguments -PreQuoted
-            $updExit = $__upd.ExitCode
-        } finally {
-            Remove-PlatformLaunch $updPlan
-        }
-
-        if ($updExit -eq 0) {
-            Write-Host "Database configuration updated successfully" -ForegroundColor Green
-        } else {
-            Write-Host "Error updating database configuration (code: $updExit)$(Get-ExitAnnotation $updExit)" -ForegroundColor Red
+    # --- UpdateDB для расширения: отдельным запуском ---
+    if ($exitCode -eq 0 -and $UpdateDB -and $Extension) {
+        Write-Host "Updating extension '$Extension'..."
+        $updExit = Invoke-UpdateRun -Extension $Extension -ConnArgs $connArgs -ExtraArgs $extraArgs -Secure $secure -TempDir $tempDir
+        if ($updExit -ne 0) {
+            Write-Host "Error updating extension '$Extension' (code: $updExit)$(Get-ExitAnnotation $updExit)" -ForegroundColor Red
             $exitCode = $updExit
+        } else {
+            Write-Host "Extension '$Extension' updated successfully" -ForegroundColor Green
         }
-        if (Test-Path $updOutFile) {
-            $updLog = Get-Content $updOutFile -Raw -ErrorAction SilentlyContinue
-            if ($updLog) {
-                Write-Host "--- Update log ---"
-                Write-Host $updLog
-                Write-Host "--- End ---"
-            }
-        }
-        Write-PlatformOutput $__upd.Output
     }
 
     # Расширение могло загрузиться «успешно» и остаться неприменимым — спрашиваем платформу.
