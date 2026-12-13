@@ -56,7 +56,7 @@
     .\cfe-build.ps1 -ExtensionDir "ext_src" -PlatformVersion "8.5.1" -OutputFile "ext_1.0.2.3.cfe"   # повторная сборка, база уже есть
 #>
 
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding=$false)]
 param(
     [Parameter(Mandatory=$true)]
     [string]$ExtensionDir,
@@ -172,7 +172,7 @@ $OutputFile = [IO.Path]::GetFullPath($OutputFile)
 $outDir = Split-Path $OutputFile -Parent
 if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 
-$script:tempDir = Join-Path $env:TEMP "cfe_build_$(Get-Random)"
+$script:tempDir = Join-Path ([IO.Path]::GetTempPath()) "cfe_build_$(Get-Random)"
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
 try {
