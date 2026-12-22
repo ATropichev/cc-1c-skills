@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# cfe-validate v1.41 — Validate 1C configuration extension structure (CFE)
+# cfe-validate v1.43 — Validate 1C configuration extension structure (CFE)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 """Validates extension Configuration.xml: root, InternalInfo, extension properties, ChildObjects, borrowed objects."""
 import sys, os, argparse, re
@@ -1015,8 +1015,12 @@ def main():
         if sub_props is None:
             return False
         sub_ob = sub_props.find(f'{{{MD}}}ObjectBelonging')
-        if sub_ob is not None and (sub_ob.text or ''):
-            return True
+        if sub_ob is not None:
+            ob_value = (sub_ob.text or '').strip()
+            if ob_value == 'Native':
+                return False
+            if ob_value:
+                return True
         sub_ext = sub_props.find(f'{{{MD}}}ExtendedConfigurationObject')
         return sub_ext is not None and bool(sub_ext.text or '')
 
@@ -2157,7 +2161,10 @@ def main():
                 continue
             ln = etree.QName(c.tag).localname
             if ln.upper() in ('TYPE', 'TYPESET', 'TYPEID'):
-                types.append(f'{ln}|{xml_inner_text(c).strip()}')
+                type_text = xml_inner_text(c).strip()
+                if re.match(r'^(?!xs:|v8:)[A-Za-z_][\w.-]*:', type_text):
+                    type_text = re.sub(r'^[A-Za-z_][\w.-]*:', 'cfg:', type_text, count=1)
+                types.append(f'{ln}|{type_text}')
             elif ln.endswith('Qualifiers'):
                 quals[ln.upper()] = norm_outer_xml(c)
         return {'Types': types, 'Quals': quals}
@@ -2204,6 +2211,21 @@ def main():
             if exact and (ku in part['Quals']) != (ku in src['Quals']):
                 return False
         return True
+
+    # Типы части xr:ExtendValue, повторяющие типы источника (с теми же квалификаторами): в ExtendValue
+    # пишут только новые типы. Тип с тем же видом, но другими квалификаторами дублем не считаем.
+    def type_duplicates_vs_source(part, src):
+        dups = []
+        for t in part['Types']:
+            if t not in src['Types']:
+                continue
+            k = qual_kind_by_type.get(t.upper())
+            if k:
+                ku = k.upper()
+                if part['Quals'].get(ku) != src['Quals'].get(ku):
+                    continue
+            dups.append(t)
+        return dups
 
     # Элементы файла объекта по ключам «Вид.Имя[.Вид.Имя…]» — та же схема, что у индекса UUID
     def md_element_map(obj_file, key):
@@ -2303,19 +2325,52 @@ def main():
             if prop == 'Type':
                 sd = type_desc(s)
                 xsi_type = c.get('{http://www.w3.org/2001/XMLSchema-instance}type') or ''
-                if state == 'MultiState' or re.search('ExtendedProperty', xsi_type, re.IGNORECASE):
+                is_multi = state == 'MultiState'
+                is_extended_property = bool(re.search('ExtendedProperty', xsi_type, re.IGNORECASE))
+                if is_multi or is_extended_property:
                     prop_ok = True
+                    if not is_multi:
+                        r.error(f'18. {key}: Type is xr:ExtendedProperty without PropertyState Type=MultiState in InternalInfo — borrowed type extension requires <xr:PropertyState><xr:Property>Type</xr:Property><xr:State>MultiState</xr:State></xr:PropertyState>; {hint}')
+                        ok = False
+                        prop_ok = False
+                    if not is_extended_property:
+                        r.error(f"18. {key}: Type has PropertyState Type=MultiState but is not xsi:type='xr:ExtendedProperty' — a borrowed property cannot replace its inherited type; use xr:ExtendedProperty with xr:ExtendValue; {hint}")
+                        ok = False
+                        prop_ok = False
+                    has_part = False
                     for part in c:
                         if not isinstance(part.tag, str):
                             continue
                         part_ln = etree.QName(part.tag).localname
-                        if part_ln.upper() not in ('CHECKVALUE', 'NOTIFYVALUE'):
-                            continue
-                        if not type_part_fits(type_desc(part), sd, False):
-                            label = 'check' if part_ln == 'CheckValue' else 'notify'
-                            r.error(f'18. {key}: Type ({label} part) {format_type_desc(part)} does not match the source configuration ({format_type_desc(s)}) — the platform loads the extension but does not apply it («Значение контролируемого свойства Тип не совпадает»); {hint}')
-                            ok = False
-                            prop_ok = False
+                        if part_ln in ('CheckValue', 'NotifyValue'):
+                            has_part = True
+                            if not type_part_fits(type_desc(part), sd, False):
+                                label = 'check' if part_ln == 'CheckValue' else 'notify'
+                                r.error(f'18. {key}: Type ({label} part) {format_type_desc(part)} does not match the source configuration ({format_type_desc(s)}) — the platform loads the extension but does not apply it («Значение контролируемого свойства Тип не совпадает»); {hint}')
+                                ok = False
+                                prop_ok = False
+                        elif part_ln == 'ExtendValue' and is_extended_property:
+                            has_part = True
+                            pd = type_desc(part)
+                            if not pd['Types']:
+                                r.error(f'18. {key}: Type (extend part) is empty — xr:ExtendValue must list new types; {hint}')
+                                ok = False
+                                prop_ok = False
+                            else:
+                                if len(pd['Types']) != len(dict.fromkeys(pd['Types'])):
+                                    r.error(f'18. {key}: Type (extend part) lists the same type more than once — xr:ExtendValue must list each new type once; {hint}')
+                                    ok = False
+                                    prop_ok = False
+                                dups = type_duplicates_vs_source(pd, sd)
+                                if dups:
+                                    dup_names = ', '.join(d.split('|', 1)[-1] for d in dups)
+                                    r.error(f'18. {key}: Type (extend part) includes {dup_names} already present in the source configuration ({format_type_desc(s)}) — xr:ExtendValue lists only new types; {hint}')
+                                    ok = False
+                                    prop_ok = False
+                    if is_extended_property and not has_part:
+                        r.error(f"18. {key}: Type xsi:type='xr:ExtendedProperty' has no xr:ExtendValue, xr:CheckValue or xr:NotifyValue — borrowed type extension must declare at least one type part; {hint}")
+                        ok = False
+                        prop_ok = False
                     if prop_ok:
                         check18_props[0] += 1
                     continue
@@ -2423,6 +2478,25 @@ def main():
             if not obj_name18:
                 continue
             dir_name = CHILD_TYPE_DIR_MAP[type_name]
+            if src_root:
+                own_obj_file = os.path.join(config_dir, dir_name, f'{obj_name18}.xml')
+                if os.path.isfile(own_obj_file):
+                    own_adopted = False
+                    try:
+                        own_root = etree.parse(own_obj_file).getroot()
+                        own_el = next((c for c in own_root if isinstance(c.tag, str)), None)
+                        if own_el is not None:
+                            own_adopted = is_adopted_md_el(own_el, True)
+                    except Exception:
+                        pass
+                    if not own_adopted:
+                        src_own_name = source_object_name(os.path.join(src_root, dir_name), obj_name18)
+                        if src_own_name:
+                            r.error(f'18. {type_name}.{obj_name18}: own object of the extension, but the source configuration has an object with this name ({type_name}.{src_own_name}) — the platform loads the extension but does not update the database («Уже существует объект с именем …»). Rename the own object (add the extension prefix)')
+                            check18_ok = False
+                            if r.stopped:
+                                break
+                            continue
             ext_idx = (ext_idx_cache[f'{type_name}.{obj_name18}'] if f'{type_name}.{obj_name18}' in ext_idx_cache
                        else md_id_index(os.path.join(config_dir, dir_name), type_name, obj_name18, True))
             if not ext_idx:
